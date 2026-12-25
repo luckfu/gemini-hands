@@ -309,3 +309,55 @@ func TestWindowsCommandForms(t *testing.T) {
 		}
 	}
 }
+
+func TestWindowsDriveRootsAndQuotedPaths(t *testing.T) {
+	refused := []string{
+		`rm -rf 'C:\Users\me'`,
+		`rm -rf "C:\Users\me"`,
+		`rm -rf C:\Users\me`,
+		`rm -rf C:\`,
+		`rm -rf C:/`,
+		`rm -rf C:\*`,
+		`rm -rf C:/*`,
+		`rm -rf C:`,
+		`rm -rf 'C:\'`,
+		`rm -rf \\?\C:\`,
+		`rm -rf \\?\C:\Users\me`,
+		`rm -rf /c/`,
+		`rm -rf /c/Users/me`,
+		`printf '/\n/tmp\n' | xargs rm -rf`,
+		`rm -rf $'\x2f'`,
+	}
+	for _, cmd := range refused {
+		if got := destructiveForOS(cmd, 0, `C:\Users\me\project`, "windows"); got == "" {
+			t.Fatalf("expected windows refusal for %q (converted cmd=%q posix=%q)", cmd, windowsBackslashToSlashCmd(cmd), windowsBackslashToSlashKeepEscapedQuote(cmd))
+		}
+	}
+	allowed := []string{
+		`rm -rf C:\Users\me\project\build`,
+		`printf '/\n/tmp'`,
+		`echo 'it'\''s fine'`,
+		`dir "C:\Users\Administrator\"`,
+		`powershell -Command "echo \"hello\""`,
+	}
+	for _, cmd := range allowed {
+		if got := destructiveForOS(cmd, 0, `C:\Users\me\project`, "windows"); got != "" {
+			t.Fatalf("windows command %q unexpectedly refused: %s", cmd, got)
+		}
+	}
+	if got := windowsBackslashToSlashKeepEscapedQuote(`echo \'hello\'`); strings.Contains(got, `/`) {
+		t.Fatalf("POSIX \\' should not be treated as a path slash: %q", got)
+	}
+}
+
+func TestDangerousWindowsDriveRootForms(t *testing.T) {
+	dangerous := []string{`C:\`, `C:/`, `C:`, `C:\*`, `C:/*`, `\\?\C:\`, `//?/C:/`, `/c/`, `/c/Users/me`}
+	for _, path := range dangerous {
+		if !isDangerousPath(path, "") {
+			t.Fatalf("expected dangerous path %q", path)
+		}
+	}
+	if isDangerousPath(`C:\Users\me\project\build`, "") {
+		t.Fatal("project build path should be allowed")
+	}
+}

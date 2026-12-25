@@ -118,54 +118,106 @@ func destructiveForOS(command string, depth int, workspace string, goos string) 
 			return reason
 		}
 	}
-	posixInput := command
 	if goos == "windows" {
-		posixInput = windowsBackslashToSlashKeepEscapedQuote(command)
+		// cmd.exe does not treat ' as a quote delimiter, so a single-quoted
+		// Windows path must still be inspected with backslashes normalized.
+		// POSIX shells do treat ' as quotes, so a second pass keeps those
+		// literals intact for escapes such as printf '/\n/tmp'.
+		cmdReason, cmdParsed := inspectNormalized(windowsBackslashToSlashCmd(command), command, depth, workspace, goos)
+		if cmdParsed && cmdReason != "" {
+			return cmdReason
+		}
+		posixReason, posixParsed := inspectNormalized(windowsBackslashToSlashKeepEscapedQuote(command), command, depth, workspace, goos)
+		if posixParsed && posixReason != "" {
+			return posixReason
+		}
+		if !cmdParsed && !posixParsed {
+			if cmdReason != "" {
+				return cmdReason
+			}
+			if posixReason != "" {
+				return posixReason
+			}
+			return parseReason(parseErr("unparseable Windows command"))
+		}
+		return ""
 	}
+	reason, _ := inspectNormalized(command, command, depth, workspace, goos)
+	return reason
+}
+
+func inspectNormalized(posixInput, original string, depth int, workspace, goos string) (string, bool) {
 	normalized, err := expandANSI(posixInput)
-	if err != nil && goos == "windows" && strings.Contains(command, `\"`) {
-		posixInput = strings.ReplaceAll(command, `\`, "/")
+	if err != nil && goos == "windows" && strings.Contains(original, `\"`) {
+		posixInput = strings.ReplaceAll(original, `\`, "/")
 		normalized, err = expandANSI(posixInput)
 	}
 	if err != nil {
-		return parseReason(err)
+		return parseReason(err), false
 	}
 	subs, err := extractSubs(normalized)
 	if err != nil {
-		return parseReason(err)
+		return parseReason(err), false
 	}
 	for _, inner := range subs {
 		if reason := destructiveForOS(inner, depth+1, workspace, goos); reason != "" {
-			return reason
+			return reason, true
 		}
 	}
 	pipes, err := pipelines(normalized)
-	if err != nil && goos == "windows" && strings.Contains(command, `\"`) {
-		if alt, altErr := expandANSI(strings.ReplaceAll(command, `\`, "/")); altErr == nil {
+	if err != nil && goos == "windows" && strings.Contains(original, `\"`) {
+		if alt, altErr := expandANSI(strings.ReplaceAll(original, `\`, "/")); altErr == nil {
 			pipes, err = pipelines(alt)
 		}
 	}
 	if err != nil {
-		return parseReason(err)
+		return parseReason(err), false
 	}
 	for _, pipe := range pipes {
 		for i, stage := range pipe {
 			reason, stageErr := checkStage(stage, depth, workspace, pipe[:i])
 			if stageErr != nil {
-				return parseReason(stageErr)
+				return parseReason(stageErr), false
 			}
 			if reason != "" {
-				return reason
+				return reason, true
 			}
 		}
 	}
-	return ""
+	return "", true
+}
+
+// windowsBackslashToSlashCmd converts every Windows path backslash to '/' so
+// cmd.exe forms such as rm -rf 'C:\Users\me' cannot hide behind POSIX quotes.
+// \" is kept so powershell -Command "echo \"hi\"" still parses.
+func windowsBackslashToSlashCmd(s string) string {
+	if !strings.Contains(s, `\`) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' {
+			if i+1 < len(s) && s[i+1] == '"' {
+				b.WriteByte('\\')
+				b.WriteByte('"')
+				i++
+				continue
+			}
+			b.WriteByte('/')
+			continue
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
 }
 
 // windowsBackslashToSlashKeepEscapedQuote converts Windows path backslashes to '/'
 // for POSIX guard inspection while preserving single-quoted literals (so POSIX
 // escapes like `printf '/\n/tmp'` and `'\x2f'` stay intact) and keeping \"
 // intact so escaped quotes inside `powershell -Command "echo \"hi\""` still parse cleanly.
+// Outside single quotes, \' is a POSIX escaped quote and must not open a
+// single-quoted region.
 func windowsBackslashToSlashKeepEscapedQuote(s string) string {
 	if !strings.Contains(s, `\`) {
 		return s
@@ -176,6 +228,16 @@ func windowsBackslashToSlashKeepEscapedQuote(s string) string {
 	inDouble := false
 	for i := 0; i < len(s); i++ {
 		ch := s[i]
+		if ch == '\\' && !inSingle {
+			if i+1 < len(s) && (s[i+1] == '"' || s[i+1] == '\'') {
+				b.WriteByte('\\')
+				b.WriteByte(s[i+1])
+				i++
+				continue
+			}
+			b.WriteByte('/')
+			continue
+		}
 		if ch == '\'' && !inDouble {
 			inSingle = !inSingle
 			b.WriteByte(ch)
@@ -184,16 +246,6 @@ func windowsBackslashToSlashKeepEscapedQuote(s string) string {
 		if ch == '"' && !inSingle {
 			inDouble = !inDouble
 			b.WriteByte(ch)
-			continue
-		}
-		if ch == '\\' && !inSingle {
-			if i+1 < len(s) && s[i+1] == '"' {
-				b.WriteByte('\\')
-				b.WriteByte('"')
-				i++
-				continue
-			}
-			b.WriteByte('/')
 			continue
 		}
 		b.WriteByte(ch)
@@ -1003,12 +1055,16 @@ func isCmdFlag(arg string) bool {
 
 func dangerousWindowsPath(raw, home string) bool {
 	text := strings.TrimSpace(raw)
+	text = strings.Trim(text, `"'`)
+	if isDangerousPath(text, home) {
+		return true
+	}
 	text = strings.TrimRight(text, `\/`)
 	if text == "" || text == "/" || text == `\` || text == "*" || text == "." || text == ".." {
 		return true
 	}
-	slash := filepathToSlash(text)
-	if len(slash) == 2 && slash[1] == ':' {
+	slash := normalizeWindowsPathForm(text)
+	if isWindowsDriveRoot(slash) {
 		return true
 	}
 	if home != "" {

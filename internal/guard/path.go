@@ -396,8 +396,15 @@ func isDangerousPath(raw, workspace string) bool {
 	if paramRE.MatchString(text) {
 		return true
 	}
+	text = normalizeWindowsPathForm(text)
+	if isWindowsDriveRoot(text) {
+		return true
+	}
 	for len(text) > 1 && strings.HasSuffix(text, "/") {
 		text = text[:len(text)-1]
+	}
+	if isWindowsDriveRoot(text) {
+		return true
 	}
 	if text == "/" || text == "*" || text == "." || text == ".." || text == "/*" || isHomeWord(text) {
 		return true
@@ -408,7 +415,7 @@ func isDangerousPath(raw, workspace string) bool {
 			text = "/"
 		}
 	}
-	if text == "/" || text == "*" || text == "." || text == ".." || isHomeWord(text) {
+	if text == "/" || text == "*" || text == "." || text == ".." || isHomeWord(text) || isWindowsDriveRoot(text) {
 		return true
 	}
 	if strings.HasPrefix(text, "~") {
@@ -542,7 +549,8 @@ func asConcretePath(text, workspace string) string {
 		}
 		return target
 	}
-	if strings.HasPrefix(expanded, "/") || isWindowsDriveSlash(expanded) {
+	expanded = normalizeWindowsPathForm(expanded)
+	if strings.HasPrefix(expanded, "/") || isWindowsDriveSlash(expanded) || isWindowsDriveRoot(expanded) {
 		return path.Clean(expanded)
 	}
 	if strings.HasPrefix(expanded, "$") {
@@ -569,11 +577,72 @@ func lookupHome(name string) string {
 }
 
 func isWindowsDriveSlash(p string) bool {
+	p = strings.ReplaceAll(p, `\`, `/`)
 	if len(p) < 3 || p[1] != ':' || p[2] != '/' {
 		return false
 	}
 	c := p[0]
 	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+}
+
+func isWindowsDriveRoot(p string) bool {
+	p = strings.ReplaceAll(strings.TrimSpace(p), `\`, `/`)
+	p = strings.TrimRight(p, "/")
+	if strings.HasSuffix(p, "/*") {
+		p = strings.TrimSuffix(p, "/*")
+		p = strings.TrimRight(p, "/")
+	}
+	if len(p) != 2 || p[1] != ':' {
+		return false
+	}
+	c := p[0]
+	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+}
+
+func driveLetter(c byte) bool {
+	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+}
+
+// normalizeWindowsPathForm rewrites backslashes, extended prefixes, and MSYS
+// drive homes so C:\, C:/, \\?\C:\, and /c/Users/me share one dangerous-path form.
+func normalizeWindowsPathForm(text string) string {
+	slash := strings.ReplaceAll(text, `\`, `/`)
+	for _, prefix := range []string{"//?/", "//./"} {
+		if len(slash) >= len(prefix) && strings.EqualFold(slash[:len(prefix)], prefix) {
+			slash = slash[len(prefix):]
+			break
+		}
+	}
+	if mapped, ok := msysDriveHomeOrRoot(slash); ok {
+		return mapped
+	}
+	return slash
+}
+
+func msysDriveHomeOrRoot(slash string) (string, bool) {
+	if len(slash) < 2 || slash[0] != '/' || !driveLetter(slash[1]) {
+		return slash, false
+	}
+	if len(slash) > 2 && slash[2] != '/' {
+		return slash, false
+	}
+	drive := string(slash[1])
+	if drive[0] >= 'a' && drive[0] <= 'z' {
+		drive = string(drive[0] - 'a' + 'A')
+	}
+	rest := ""
+	if len(slash) > 2 {
+		rest = slash[2:]
+	}
+	trimmed := strings.Trim(rest, "/")
+	if trimmed == "" || trimmed == "*" {
+		return drive + ":/", true
+	}
+	parts := strings.Split(trimmed, "/")
+	if len(parts) >= 1 && strings.EqualFold(parts[0], "Users") && len(parts) <= 2 {
+		return drive + ":/" + trimmed, true
+	}
+	return slash, false
 }
 
 func expandWindowsHomePercent(s string) string {
