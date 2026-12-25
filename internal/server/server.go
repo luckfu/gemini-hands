@@ -169,16 +169,15 @@ func HandlerWith(rt *runtime.Runtime, opt Options) http.Handler {
 		writeHealth(w, rt, opt.Connect, opt.ListenHost, opt.ListenPort)
 	})
 	mcpHandler := func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, MCP-Protocol-Version")
-		// WWW-Authenticate is not CORS-safelisted: without Expose-Headers a
-		// browser client cannot read the OAuth challenge and stalls before
-		// dynamic registration.
-		w.Header().Set("Access-Control-Expose-Headers", "WWW-Authenticate, MCP-Session-Id")
-		if r.Method == http.MethodOptions {
-			w.WriteHeader(http.StatusNoContent)
-			return
+		// CORS is for browser clients on a remote origin. Local connect is
+		// unauthenticated by default, so ACAO * would let any webpage read
+		// 127.0.0.1 /mcp responses and invoke tools.
+		if remote {
+			setMCPCORSHeaders(w)
+			if r.Method == http.MethodOptions {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
 		}
 		if requireAuth && !bearerOK(r, provider, opt.BearerToken) {
 			if remote {
@@ -195,14 +194,42 @@ func HandlerWith(rt *runtime.Runtime, opt Options) http.Handler {
 	mux.HandleFunc("/mcp/", mcpHandler)
 	if remote {
 		// Some MCP clients probe the origin root before starting OAuth discovery.
-		mux.HandleFunc("/{$}", func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Access-Control-Allow-Origin", "*")
-			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-			_, _ = w.Write([]byte("gemini-hands MCP is running\n"))
-		})
+		mux.HandleFunc("/{$}", serveRootProbe)
 		return withRequestLog(mux)
 	}
 	return mux
+}
+
+func setMCPCORSHeaders(w http.ResponseWriter) {
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+	// Mcp-Session-Id is sent on post-initialize requests; Last-Event-ID resumes
+	// Streamable HTTP SSE. Neither is CORS-safelisted.
+	w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Accept, MCP-Protocol-Version, Mcp-Session-Id, Last-Event-ID")
+	// WWW-Authenticate is not CORS-safelisted: without Expose-Headers a
+	// browser client cannot read the OAuth challenge and stalls before
+	// dynamic registration.
+	w.Header().Set("Access-Control-Expose-Headers", "WWW-Authenticate, Mcp-Session-Id")
+}
+
+func serveRootProbe(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	w.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
+	if r.Method == http.MethodOptions {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD, OPTIONS")
+		http.Error(w, "method", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	if r.Method == http.MethodHead {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	_, _ = w.Write([]byte("gemini-hands MCP is running\n"))
 }
 
 func bearerOK(r *http.Request, provider *oauth.Provider, staticBearer string) bool {
